@@ -1,0 +1,6 @@
+{
+  "name": "Complete Marvel Movies & Series Flowchart",
+  "description": "Interactive chronological flowchart of all Marvel movies and series from 1944 to 2026+ with series highlighting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
