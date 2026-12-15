@@ -3,7 +3,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useMemo, useState, type MouseEvent } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+  type PointerEvent,
+} from 'react';
 import { getPosterKey, MARVEL_POSTERS } from './data/marvelPosters';
 import {
   leftItems,
@@ -51,10 +58,82 @@ function buildSnakeRows(items: MarvelEntry[], cols = 5): SnakeNode[][] {
   return rows;
 }
 
+const DESCRIPTOR_SUBS = new Set(['SERIES', 'NETFLIX SERIES', 'SPECIAL', 'REBOOT']);
+
+function formatCopyText(m: MarvelEntry): string {
+  const sub = m.sub?.trim();
+  let title = m.main;
+
+  if (sub && !DESCRIPTOR_SUBS.has(sub)) {
+    if (sub === 'INTO THE' || sub === 'ACROSS THE' || sub === 'BEYOND THE') {
+      title = `${sub} ${m.main}`;
+    } else if (sub === 'X-MEN' && m.main === 'X2') {
+      title = `X2: X-MEN UNITED`;
+    } else if (m.part && m.part !== m.yr) {
+      title = `${m.main} ${m.part}: ${sub}`;
+    } else {
+      title = `${m.main}: ${sub}`;
+    }
+  } else if (m.part && m.part !== m.yr) {
+    title = `${m.main} ${m.part}`;
+  }
+
+  return m.yr ? `${title} (${m.yr})` : title;
+}
+
+async function copyToClipboard(text: string): Promise<boolean> {
+  if (navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback below
+    }
+  }
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.left = '-9999px';
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
 export default function App() {
   const [activeGroup, setActiveGroup] = useState<string | null>(null);
   const [activeLabel, setActiveLabel] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [holdingKey, setHoldingKey] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [copiedText, setCopiedText] = useState<string>('');
+
+  const holdTimerRef = useRef<number | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+  const holdStartPosRef = useRef<{ x: number; y: number } | null>(null);
+  const longPressTriggeredRef = useRef<boolean>(false);
+
+  const clearHoldTimer = () => {
+    if (holdTimerRef.current !== null) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    holdStartPosRef.current = null;
+    setHoldingKey(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (holdTimerRef.current !== null) window.clearTimeout(holdTimerRef.current);
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+    };
+  }, []);
 
   const leftRows = useMemo(() => buildSnakeRows(leftItems), []);
   const rightRows = useMemo(() => buildSnakeRows(rightItems), []);
@@ -105,6 +184,10 @@ export default function App() {
     label: string,
   ) => {
     e.stopPropagation();
+    if (longPressTriggeredRef.current) {
+      longPressTriggeredRef.current = false;
+      return;
+    }
     setSearchQuery('');
     if (!group || activeGroup === group) {
       setActiveGroup(null);
@@ -115,6 +198,46 @@ export default function App() {
     setActiveLabel(label);
   };
 
+  const handlePointerDown = (
+    e: PointerEvent<HTMLDivElement>,
+    nodeKey: string,
+    item: MarvelEntry,
+  ) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    clearHoldTimer();
+    longPressTriggeredRef.current = false;
+    holdStartPosRef.current = { x: e.clientX, y: e.clientY };
+    setHoldingKey(nodeKey);
+
+    holdTimerRef.current = window.setTimeout(async () => {
+      holdTimerRef.current = null;
+      holdStartPosRef.current = null;
+      setHoldingKey(null);
+      longPressTriggeredRef.current = true;
+
+      const textToCopy = formatCopyText(item);
+      await copyToClipboard(textToCopy);
+      navigator.vibrate?.(40);
+
+      setCopiedKey(nodeKey);
+      setCopiedText(textToCopy);
+      if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
+      copiedTimerRef.current = window.setTimeout(() => {
+        setCopiedKey(null);
+        setCopiedText('');
+      }, 3000);
+    }, 3000);
+  };
+
+  const handlePointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    if (!holdStartPosRef.current) return;
+    const dx = Math.abs(e.clientX - holdStartPosRef.current.x);
+    const dy = Math.abs(e.clientY - holdStartPosRef.current.y);
+    if (dx > 12 || dy > 12) {
+      clearHoldTimer();
+    }
+  };
+
   const handleClear = (e?: MouseEvent<HTMLButtonElement>) => {
     e?.stopPropagation();
     setActiveGroup(null);
@@ -123,7 +246,9 @@ export default function App() {
   };
 
   let statusText = DEFAULT_STATUS;
-  if (normalizedQuery) {
+  if (copiedText) {
+    statusText = `📋 কপি হয়েছে: "${copiedText}"`;
+  } else if (normalizedQuery) {
     statusText = `🔍 "${searchQuery.trim()}" — ${primaryCount}টি টাইটেল পাওয়া গেছে`;
   } else if (activeGroup) {
     statusText =
@@ -146,13 +271,22 @@ export default function App() {
                 : '';
           const label = [m.main, m.part].filter(Boolean).join(' ').trim();
           const posterUrl = MARVEL_POSTERS[getPosterKey(m)];
+          const nodeKey = `${prefix}-${rowIdx}-${colIdx}-${m.main}-${m.yr}`;
+          const isHolding = holdingKey === nodeKey;
+          const isCopied = copiedKey === nodeKey;
 
           return (
             <div
-              key={`${prefix}-${rowIdx}-${colIdx}-${m.main}-${m.yr}`}
-              className={`logo-node ${m.arrowClass}${hlClass}`}
+              key={nodeKey}
+              className={`logo-node ${m.arrowClass}${hlClass}${isCopied ? ' is-copied' : ''}`}
               data-group={grp}
               onClick={(e) => handleNodeClick(e, grp, label)}
+              onPointerDown={(e) => handlePointerDown(e, nodeKey, m)}
+              onPointerMove={handlePointerMove}
+              onPointerUp={clearHoldTimer}
+              onPointerCancel={clearHoldTimer}
+              onPointerLeave={clearHoldTimer}
+              onContextMenu={(e) => e.preventDefault()}
             >
               {posterUrl && (
                 <div className="poster-bg-wrap">
@@ -177,6 +311,7 @@ export default function App() {
                 </span>
                 {m.yr && <span className="yr-tag">{m.yr}</span>}
               </div>
+              {isHolding && <div className="hold-progress-bar" />}
             </div>
           );
         })}
@@ -265,6 +400,9 @@ export default function App() {
                   : '';
             const isSecretWars = item.main === 'SECRET WARS';
             const posterUrl = MARVEL_POSTERS[getPosterKey(item)];
+            const nodeKey = `finale-${item.main}-${item.yr}`;
+            const isHolding = holdingKey === nodeKey;
+            const isCopied = copiedKey === nodeKey;
 
             return (
               <div
@@ -273,9 +411,15 @@ export default function App() {
               >
                 {idx === 1 && <span className="finale-arrow-mid">➔</span>}
                 <div
-                  className={`finale-node logo-node${hlClass}`}
+                  className={`finale-node logo-node${hlClass}${isCopied ? ' is-copied' : ''}`}
                   data-group={item.group}
                   onClick={(e) => handleNodeClick(e, item.group, item.main)}
+                  onPointerDown={(e) => handlePointerDown(e, nodeKey, item)}
+                  onPointerMove={handlePointerMove}
+                  onPointerUp={clearHoldTimer}
+                  onPointerCancel={clearHoldTimer}
+                  onPointerLeave={clearHoldTimer}
+                  onContextMenu={(e) => e.preventDefault()}
                 >
                   {posterUrl && (
                     <div className="poster-bg-wrap">
@@ -301,6 +445,7 @@ export default function App() {
                     </span>
                     <span className="yr-tag">{item.yr}</span>
                   </div>
+                  {isHolding && <div className="hold-progress-bar" />}
                 </div>
               </div>
             );
